@@ -12,6 +12,8 @@
 
   let enabled = false;
   let lockedHref = "";
+  let mode = "exact";
+  let lockKey = "";
   let titleObserver = null;
   let applyingTitle = false;
   let prefixedTitle = null;
@@ -19,8 +21,21 @@
   let customTitle = "";
   let allowNavigationUntil = 0;
 
+  function isLockActive() {
+    if (!enabled) return false;
+
+    // Reloading the extension invalidates its old scripts without removing
+    // their DOM listeners. Those scripts must stop guarding the page.
+    if (!chrome.runtime.id) {
+      setLocked(false);
+      return false;
+    }
+
+    return true;
+  }
+
   function beforeUnload(event) {
-    if (!enabled || canNavigate()) return undefined;
+    if (!isLockActive() || canNavigate()) return undefined;
 
     event.preventDefault();
     event.returnValue = true;
@@ -32,6 +47,8 @@
       enabled,
       href: location.href,
       lockedHref,
+      mode,
+      lockKey,
       customTitle,
     };
   }
@@ -46,7 +63,7 @@
   }
 
   function applyLockedTitle() {
-    if (!enabled || applyingTitle) return;
+    if (!isLockActive() || applyingTitle) return;
 
     if (document.title !== prefixedTitle) {
       pageTitle = document.title;
@@ -70,7 +87,7 @@
   }
 
   function onClick(event) {
-    if (!enabled || event.defaultPrevented || canNavigate()) return;
+    if (!isLockActive() || event.defaultPrevented || canNavigate()) return;
     if (
       event.button !== 0 ||
       event.metaKey ||
@@ -85,7 +102,10 @@
     if (!link || opensOutsideCurrentTab(link) || link.hasAttribute("download")) {
       return;
     }
-    if (!isLeavingLockedUrl(link.href)) return;
+    if (!isLeavingLockedUrl(link.href)) {
+      allowScopedNavigation(link.href);
+      return;
+    }
 
     if (confirmNavigation()) return;
 
@@ -94,10 +114,14 @@
   }
 
   function onTurboBeforeVisit(event) {
-    if (!enabled || canNavigate()) return;
+    if (!isLockActive() || canNavigate()) return;
 
     const nextUrl = event.detail && event.detail.url;
-    if (!nextUrl || !isLeavingLockedUrl(nextUrl)) return;
+    if (!nextUrl) return;
+    if (!isLeavingLockedUrl(nextUrl)) {
+      allowScopedNavigation(nextUrl);
+      return;
+    }
 
     if (confirmNavigation()) return;
 
@@ -118,20 +142,20 @@
 
   function isLeavingLockedUrl(nextHref) {
     try {
-      const current = comparableUrl(location.href);
-      const locked = comparableUrl(lockedHref || location.href);
-      const next = comparableUrl(nextHref);
-
-      return next !== current && next !== locked;
+      const next = new URL(nextHref, location.href).href;
+      return !globalThis.pageLockerScope.matches({ href: lockedHref, mode }, next);
     } catch (_) {
       return false;
     }
   }
 
-  function comparableUrl(href) {
-    const url = new URL(href, location.href);
-    url.hash = "";
-    return url.href;
+  function allowScopedNavigation(nextHref) {
+    // A full document navigation within a broad scope also fires beforeunload.
+    // Reloading the current URL still needs confirmation.
+    if (new URL(nextHref, location.href).href !== location.href) {
+      allowNavigationUntil = Date.now() + 3000;
+      watchForUrlChange();
+    }
   }
 
   function closestLink(target) {
@@ -152,9 +176,10 @@
     const deadline = Date.now() + 3000;
 
     const check = () => {
-      if (!enabled) return;
+      if (!isLockActive()) return;
 
       if (location.href !== startHref) {
+        allowNavigationUntil = 0;
         notifyUrlChanged();
         return;
       }
@@ -204,8 +229,10 @@
     titleObserver = null;
   }
 
-  function setLocked(nextEnabled, href, title) {
+  function setLocked(nextEnabled, href, title, nextMode = "exact", nextLockKey = "") {
     enabled = Boolean(nextEnabled);
+    mode = nextMode;
+    lockKey = enabled ? nextLockKey : "";
     lockedHref = enabled ? href || location.href : "";
     customTitle = enabled && typeof title === "string" ? title : "";
 
@@ -237,7 +264,7 @@
     }
 
     if (message.type === "set-locked") {
-      sendResponse(setLocked(message.enabled, message.href, message.title));
+      sendResponse(setLocked(message.enabled, message.href, message.title, message.mode, message.lockKey));
       return false;
     }
 
@@ -250,7 +277,7 @@
 
       const title = window.prompt(
         "Rename locked page. Leave blank to restore the site's title:",
-        customTitle || pageTitle
+        message.initialLock ? document.title : customTitle || pageTitle
       );
       sendResponse({ title: title === null ? null : title.trim() });
       return false;

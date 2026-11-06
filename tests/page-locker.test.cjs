@@ -3,10 +3,12 @@ const { readFileSync } = require("node:fs");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
+const scopeSource = readFileSync(`${__dirname}/../lock-scope.js`, "utf8");
 const contentSource = readFileSync(`${__dirname}/../content.js`, "utf8");
 const backgroundSource = readFileSync(`${__dirname}/../background.js`, "utf8");
 const LOCKS_KEY = "pageLockerUrlLocks";
 const HREF = "https://example.com/work";
+const PAGE_KEY = `page:${HREF}`;
 
 function event() {
   const listeners = [];
@@ -23,20 +25,30 @@ function createPage(href, initialTitle) {
   let pendingMutation = false;
   const observers = new Set();
   const listeners = new Map();
+  const documentListeners = new Map();
   const messages = [];
-  const page = { nextTitle: null, alerts: [], promptCount: 0 };
+  const timers = new Map();
+  let now = 0;
+  let nextTimer = 0;
+  const page = {
+    nextTitle: null, alerts: [], promptCount: 0,
+    confirmResult: true, confirmCount: 0, sentMessages: [],
+  };
   const document = {
     head: {},
     get title() { return title; },
     set title(value) { title = value; pendingMutation = true; },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(name, listener) {
+      if (!documentListeners.has(name)) documentListeners.set(name, new Set());
+      documentListeners.get(name).add(listener);
+    },
+    removeEventListener(name, listener) { documentListeners.get(name)?.delete(listener); },
   };
   const context = vm.createContext({
     document,
     location: { href },
     URL,
-    Date,
+    Date: class extends Date { static now() { return now; } },
     window: {
       addEventListener(name, listener) { listeners.set(name, listener); },
       removeEventListener(name) { listeners.delete(name); },
@@ -46,8 +58,16 @@ function createPage(href, initialTitle) {
         return page.nextTitle;
       },
       alert(message) { page.alerts.push(message); },
+      confirm() { page.confirmCount++; return page.confirmResult; },
+      setTimeout(callback, delay) {
+        timers.set(++nextTimer, { callback, at: now + delay });
+        return nextTimer;
+      },
     },
-    chrome: { runtime: { onMessage: {
+    chrome: { runtime: {
+      id: "page-locker-test",
+      sendMessage(message) { page.sentMessages.push(message); return Promise.resolve(); },
+      onMessage: {
       addListener(listener) { messages.push(listener); },
     } } },
     MutationObserver: class {
@@ -60,7 +80,35 @@ function createPage(href, initialTitle) {
     context,
     document,
     listeners,
-    inject() { vm.runInContext(contentSource, context); },
+    emitDocument(name, properties = {}) {
+      const event = {
+        button: 0, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopImmediatePropagation() { this.stopped = true; },
+        ...properties,
+      };
+      for (const listener of documentListeners.get(name) || []) {
+        listener(event);
+        if (event.stopped) break;
+      }
+      return event;
+    },
+    clickLink(href) {
+      const link = { href, getAttribute() { return null; }, hasAttribute() { return false; } };
+      return this.emitDocument("click", { target: { closest() { return link; } } });
+    },
+    advanceTimers(duration) {
+      const end = now + duration;
+      while (true) {
+        const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > end) break;
+        now = next[1].at;
+        timers.delete(next[0]);
+        next[1].callback();
+      }
+      now = end;
+    },
+    inject() { vm.runInContext(scopeSource, context); vm.runInContext(contentSource, context); },
     message(message) {
       let response;
       for (const listener of messages) {
@@ -87,11 +135,17 @@ function createExtension(savedLocks = {}) {
   const storage = { [LOCKS_KEY]: structuredClone(savedLocks) };
   const tabs = new Map();
   const menus = [];
+  const actions = new Map();
+  function updateAction({ tabId, ...values }) {
+    actions.set(tabId, { ...actions.get(tabId), ...values });
+  }
   const chrome = {
     runtime: { onInstalled: event(), onStartup: event(), onMessage: event() },
     action: {
       onClicked: event(),
-      async setIcon() {}, async setBadgeText() {}, async setTitle() {},
+      async setIcon(value) { updateAction(value); },
+      async setBadgeText(value) { updateAction(value); },
+      async setTitle(value) { updateAction(value); },
     },
     contextMenus: {
       create(menu) { menus.push(menu); },
@@ -114,9 +168,11 @@ function createExtension(savedLocks = {}) {
       async set(values) { Object.assign(storage, structuredClone(values)); },
     } },
   };
-  vm.runInNewContext(backgroundSource, { chrome, console });
+  const backgroundContext = vm.createContext({ chrome, console, URL });
+  backgroundContext.importScripts = () => vm.runInContext(scopeSource, backgroundContext);
+  vm.runInContext(backgroundSource, backgroundContext);
   return {
-    chrome, storage, menus,
+    chrome, storage, menus, actions,
     page(id = 1, title = "Work", href = HREF) {
       const page = createPage(href, title);
       tabs.set(id, page);
@@ -140,7 +196,7 @@ test("locking prompts for a title and saves it for matching tabs", async () => {
   page.nextTitle = "  Project dashboard  ";
   await extension.toggle();
   assert.equal(page.promptCount, 1);
-  assert.equal(page.promptDefault, "Work");
+  assert.equal(page.promptDefault, "🔒 Work");
   assert.equal(page.document.title, "🔒 Project dashboard");
   assert.equal(duplicate.document.title, "🔒 Project dashboard");
   assert.equal(extension.storage[LOCKS_KEY][HREF].title, "Project dashboard");
@@ -167,7 +223,7 @@ test("the toolbar menu renames a locked URL and updates matching tabs", async ()
   const extension = createExtension();
   const page = extension.page();
   const duplicate = extension.page(2, "Another copy");
-  const differentUrl = extension.page(3, "Other page", `${HREF}#other`);
+  const differentUrl = extension.page(3, "Other page", `${HREF}/other`);
   await extension.chrome.runtime.onInstalled.emit();
   assert.equal(extension.menus[0].contexts[0], "action");
   await extension.toggle();
@@ -265,3 +321,245 @@ test("renaming an unlocked page explains how to lock it first", async () => {
   assert.equal(page.document.title, "Work");
   assert.deepEqual(extension.storage[LOCKS_KEY], {});
 });
+
+test("repeated injection adds only one link confirmation", () => {
+  const page = createPage(HREF, "Work");
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF);
+  // Repeated injection must not accumulate click or Turbo handlers.
+  for (let i = 0; i < 30; i++) page.inject();
+  assert.equal(page.clickLink(`${HREF}/next`).defaultPrevented, false);
+  page.advanceTimers(100);
+  assert.equal(page.emitDocument("turbo:before-visit", {
+    detail: { url: `${HREF}/next` },
+  }).defaultPrevented, false);
+  const unload = { preventDefault() { this.prevented = true; } };
+  page.listeners.get("beforeunload")(unload);
+  assert.equal(unload.prevented, undefined);
+  assert.equal(page.confirmCount, 1);
+});
+
+test("cancelling a visit continues to protect the page", () => {
+  const page = createPage(HREF, "Work");
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF);
+  page.confirmResult = false;
+  const click = page.clickLink(`${HREF}/next`);
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.stopped, true);
+  assert.equal(page.emitDocument("turbo:before-visit", {
+    detail: { url: `${HREF}/next` },
+  }).defaultPrevented, true);
+  const unload = { preventDefault() { this.prevented = true; } };
+  page.listeners.get("beforeunload")(unload);
+  assert.equal(unload.prevented, true);
+});
+
+test("a cancelled native tab close stays protected across reconciliation", () => {
+  const page = createPage(HREF, "Work");
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF);
+  for (let i = 0; i < 50; i++) {
+    page.inject();
+    page.context.__pageLocker.setLocked(true, HREF);
+  }
+  const handler = page.listeners.get("beforeunload");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const unload = { preventDefault() { this.prevented = true; } };
+    handler(unload);
+    assert.equal(unload.prevented, true);
+    assert.equal(unload.returnValue, true);
+    assert.equal(page.confirmCount, 0, "tab close must use only the native dialog");
+  }
+});
+
+for (const trigger of ["click", "turbo:before-visit", "beforeunload", "title"]) {
+  test(`stale scripts retire on ${trigger} after an extension reload`, () => {
+    const page = createPage(HREF, "Work");
+    page.inject();
+    page.context.__pageLocker.setLocked(true, HREF);
+    page.flushTitles();
+    page.context.chrome.runtime.id = undefined;
+    if (trigger === "beforeunload") {
+      const unload = { preventDefault() { this.prevented = true; } };
+      page.listeners.get("beforeunload")(unload);
+      assert.equal(unload.prevented, undefined);
+    } else if (trigger === "title") {
+      page.setSiteTitle("Updated work");
+    } else if (trigger === "click") {
+      assert.equal(page.clickLink(`${HREF}/next`).defaultPrevented, false);
+    } else {
+      assert.equal(page.emitDocument(trigger, {
+        detail: { url: `${HREF}/next` },
+      }).defaultPrevented, false);
+    }
+    assert.equal(page.confirmCount, 0);
+    assert.equal(page.listeners.has("beforeunload"), false);
+    assert.equal(page.context.__pageLocker.getState().enabled, false);
+  });
+}
+
+async function chooseMode(extension, mode, id = 1) {
+  await extension.chrome.contextMenus.onClicked.emit(
+    { menuItemId: `page-locker-${mode}` }, await extension.chrome.tabs.get(id)
+  );
+}
+
+for (const mode of ["exact", "page", "domain"]) {
+  test(`${mode} mode persists, restores, and renames matching tabs`, async () => {
+    const extension = createExtension();
+    const href = `${HREF}?filter=open`;
+    const page = extension.page(1, "Work", href);
+    const query = extension.page(2, "Filtered", `${HREF}?filter=closed#results`);
+    const path = extension.page(3, "Other path", "https://example.com/other");
+    const outside = extension.page(4, "Other domain", "https://example.com.evil.test/work");
+    await chooseMode(extension, mode);
+    const key = mode === "exact" ? href : mode === "page" ? `page:${HREF}` : "domain:example.com";
+    assert.equal(extension.storage[LOCKS_KEY][key].mode, mode);
+    assert.equal(page.context.__pageLocker.getState().enabled, true);
+    assert.equal(query.context.__pageLocker.getState().enabled, mode !== "exact");
+    assert.equal(path.context.__pageLocker.getState().enabled, mode === "domain");
+    assert.equal(outside.context.__pageLocker.getState().enabled, false);
+    await extension.rename("Workspace");
+    assert.equal(extension.storage[LOCKS_KEY][key].title, "Workspace");
+    if (mode !== "exact") assert.equal(query.document.title, "🔒 Workspace");
+    if (mode === "domain") assert.equal(path.document.title, "🔒 Workspace");
+
+    const restarted = createExtension(extension.storage[LOCKS_KEY]);
+    const restored = restarted.page(1, "Restored", href);
+    await restarted.chrome.runtime.onStartup.emit();
+    assert.equal(restored.context.__pageLocker.getState().mode, mode);
+    assert.equal(restored.document.title, "🔒 Workspace");
+    await extension.toggle();
+    assert.deepEqual(extension.storage[LOCKS_KEY], {});
+    assert.equal(query.context.__pageLocker.getState().enabled, false);
+    assert.equal(path.context.__pageLocker.getState().enabled, false);
+  });
+}
+
+for (const mode of ["exact", "page", "domain"]) {
+  test(`${mode} navigation guards respect scope and still protect closing the tab`, () => {
+    const href = `${HREF}?filter=open`;
+    const page = createPage(href, "Work");
+    page.inject();
+    page.context.__pageLocker.setLocked(true, href, "", mode);
+    page.confirmResult = false;
+    assert.equal(page.clickLink(`${HREF}?filter=closed`).defaultPrevented, mode === "exact");
+    page.advanceTimers(3100);
+    assert.equal(page.clickLink("https://example.com/other").defaultPrevented, mode !== "domain");
+    page.advanceTimers(3100);
+    assert.equal(page.clickLink("https://example.com.evil.test/work").defaultPrevented, true);
+    assert.equal(page.clickLink("https://sub.example.com/work").defaultPrevented, true);
+    const unload = { preventDefault() { this.prevented = true; } };
+    page.listeners.get("beforeunload")(unload);
+    assert.equal(unload.prevented, true);
+  });
+}
+
+test("page scope stays locked across query changes", async () => {
+  const extension = createExtension();
+  const page = extension.page(1, "Filters", `${HREF}?filter=open`);
+  await chooseMode(extension, "page");
+  assert.equal(extension.storage[LOCKS_KEY][PAGE_KEY].mode, "page");
+  assert.match(extension.actions.get(1).title, /page locked/);
+  await extension.rename("My filters");
+  // Chrome emits tabs.onUpdated for History API URL changes.
+  page.context.location.href = `${HREF}?filter=closed#results`;
+  await extension.chrome.tabs.onUpdated.emit(1, { url: page.context.location.href });
+  assert.equal(page.context.__pageLocker.getState().enabled, true);
+  assert.equal(page.document.title, "🔒 My filters");
+  assert.equal(page.confirmCount, 0);
+  await extension.toggle();
+  assert.deepEqual(extension.storage[LOCKS_KEY], {});
+});
+
+test("internal domain navigation skips unload confirmation then protects the new page", () => {
+  const page = createPage(HREF, "Work");
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF, "", "domain");
+  page.clickLink("https://example.com/next");
+  const unload = { preventDefault() { this.prevented = true; } };
+  page.listeners.get("beforeunload")(unload);
+  assert.equal(unload.prevented, undefined);
+  assert.equal(page.confirmCount, 0);
+  page.context.location.href = "https://example.com/next";
+  page.advanceTimers(100);
+  const close = { preventDefault() { this.prevented = true; } };
+  page.listeners.get("beforeunload")(close);
+  assert.equal(close.prevented, true);
+});
+
+test("switching modes preserves the name and removes the old rule", async () => {
+  const extension = createExtension();
+  const page = extension.page();
+  await extension.toggle();
+  await extension.rename("Workspace");
+  await chooseMode(extension, "domain");
+  assert.deepEqual(Object.keys(extension.storage[LOCKS_KEY]), ["domain:example.com"]);
+  assert.equal(page.context.__pageLocker.getState().mode, "domain");
+  assert.equal(page.document.title, "🔒 Workspace");
+  await chooseMode(extension, "page");
+  assert.deepEqual(Object.keys(extension.storage[LOCKS_KEY]), [`page:${HREF}`]);
+  assert.equal(page.context.__pageLocker.getState().mode, "page");
+});
+
+test("unlock removes overlapping rules rather than re-arming a broader lock", async () => {
+  const extension = createExtension({
+    [HREF]: { href: HREF },
+    "domain:example.com": { href: HREF, mode: "domain" },
+  });
+  const page = extension.page();
+  await extension.chrome.runtime.onStartup.emit();
+  await extension.toggle();
+  assert.deepEqual(extension.storage[LOCKS_KEY], {});
+  assert.equal(page.context.__pageLocker.getState().enabled, false);
+});
+
+test("the action menu exposes all three lock modes", async () => {
+  const extension = createExtension();
+  await extension.chrome.runtime.onInstalled.emit();
+  for (const mode of ["exact", "page", "domain"]) {
+    assert.ok(extension.menus.some((menu) => menu.id === `page-locker-${mode}`));
+  }
+});
+
+test("file pages support the default exact URL lock without a hostname scope", async () => {
+  const extension = createExtension();
+  const page = extension.page(1, "Local file", "file:///home/example/work.html");
+  await extension.toggle();
+  assert.equal(page.context.__pageLocker.getState().enabled, true);
+  await extension.toggle();
+  assert.equal(page.context.__pageLocker.getState().enabled, false);
+});
+
+test("reload still prompts in broad modes when no link navigation is pending", () => {
+  for (const mode of ["page", "domain"]) {
+    const page = createPage(HREF, "Work");
+    page.inject();
+    page.context.__pageLocker.setLocked(true, HREF, "", mode);
+    page.clickLink(HREF);
+    const unload = { preventDefault() { this.prevented = true; } };
+    page.listeners.get("beforeunload")(unload);
+    assert.equal(unload.prevented, true);
+  }
+});
+
+
+for (const changedHref of [`${HREF}?filter=closed#results`, `${HREF}?filter=open#other`]) {
+  test(`the default lock includes query strings and fragments: ${changedHref}`, async () => {
+    const href = `${HREF}?filter=open#results`;
+    const extension = createExtension();
+    const page = extension.page(1, "Work", href);
+    await extension.toggle();
+    assert.equal(extension.storage[LOCKS_KEY][href].mode, "exact");
+    assert.match(extension.actions.get(1).title, /exact URL locked/);
+    page.confirmResult = false;
+    assert.equal(page.clickLink(changedHref).defaultPrevented, true);
+    assert.equal(page.confirmCount, 1);
+    // Scripted URL changes cannot be cancelled, but must refresh the icon.
+    page.context.location.href = changedHref;
+    await extension.chrome.tabs.onUpdated.emit(1, { url: changedHref });
+    assert.equal(page.context.__pageLocker.getState().enabled, false);
+    assert.equal(extension.actions.get(1).path[16], "icons/page-16.png");
+  });
+}

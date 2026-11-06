@@ -1,11 +1,23 @@
 // Background service worker for page-locker.
 // Click the extension action to persistently toggle a beforeunload lock for the
-// active URL.
+// active URL, including its query string and fragment.
+
+importScripts("lock-scope.js");
+const scope = globalThis.pageLockerScope;
+const LOCK_MODES = {
+  exact: "Lock exact URL (including query string)",
+  page: "Lock page (allow query string changes)",
+  domain: "Lock domain (allow all paths and queries)",
+};
 
 const LOCKS_KEY = "pageLockerUrlLocks";
 const RENAME_MENU_ID = "page-locker-rename";
-const TITLE_UNLOCK = "Page Locker: locked URL - click to unlock";
-const TITLE_LOCK = "Page Locker: click to lock this URL";
+const LOCK_TITLES = {
+  exact: "exact URL locked",
+  page: "page locked (query changes allowed)",
+  domain: "domain locked",
+};
+const TITLE_LOCK = "Page Locker: click to lock this page";
 const TITLE_UNAVAILABLE = "Page Locker: cannot lock this page";
 const PAGE_ICONS = {
   16: "icons/page-16.png",
@@ -28,6 +40,13 @@ chrome.runtime.onInstalled.addListener(async () => {
     title: "Rename locked page…",
     contexts: ["action"],
   });
+  for (const [mode, title] of Object.entries(LOCK_MODES)) {
+    chrome.contextMenus.create({
+      id: `page-locker-${mode}`,
+      title,
+      contexts: ["action"],
+    });
+  }
   await renderDefaultAction();
   await syncOpenTabs();
 });
@@ -48,19 +67,18 @@ chrome.action.onClicked.addListener(async (tab) => {
     if (!href) throw new Error("missing tab URL");
 
     const storedLock = await readLock(href);
-    const nextEnabled = !(state.enabled || storedLock);
-    const nextState = await setPageLocked(tab.id, nextEnabled, href);
-
-    if (nextState.enabled) {
-      await rememberLock(nextState.lockedHref || href);
+    if (state.enabled || storedLock) {
+      const locks = await readLocks();
+      // Unlock all rules covering this URL so a broader rule cannot re-arm it.
+      for (const [key, lock] of Object.entries(locks)) {
+        if (scope.matches(lock, href) || key === state.lockKey) delete locks[key];
+      }
+      await writeLocks(locks);
+      await setPageLocked(tab.id, false, href);
+      await syncOpenTabs();
     } else {
-      await forgetLock(href);
-      await forgetLock(state.lockedHref);
-      await forgetLock(nextState.lockedHref);
+      await lockTab(tab.id, href, "exact");
     }
-
-    await renderAction(tab.id, nextState.enabled);
-    if (nextState.enabled) await promptForLockedTitle(tab.id);
   } catch (error) {
     console.warn("page-locker: unable to toggle lock", error);
     await renderUnavailable(tab.id);
@@ -68,35 +86,62 @@ chrome.action.onClicked.addListener(async (tab) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== RENAME_MENU_ID || !Number.isInteger(tab?.id)) return;
-
-  await promptForLockedTitle(tab.id);
+  if (!Number.isInteger(tab?.id)) return;
+  if (info.menuItemId === RENAME_MENU_ID) {
+    await promptForLockedTitle(tab.id);
+    return;
+  }
+  const mode = String(info.menuItemId).replace("page-locker-", "");
+  if (!Object.hasOwn(LOCK_MODES, mode)) return;
+  try {
+    await ensureContentScript(tab.id);
+    const state = await getPageState(tab.id);
+    await lockTab(tab.id, state.href || tab.url, mode);
+  } catch (error) {
+    console.warn("page-locker: unable to set lock mode", error);
+    await renderUnavailable(tab.id);
+  }
 });
 
-async function promptForLockedTitle(tabId) {
+async function lockTab(tabId, href, mode) {
+  const locks = await readLocks();
+  const key = scope.key(href, mode);
+  const previous = scope.find(locks, href);
+  // Replace all covering rules so the selected mode takes effect immediately.
+  for (const [key, lock] of Object.entries(locks)) {
+    if (scope.matches(lock, href)) delete locks[key];
+  }
+  locks[key] = { href, mode, lockedAt: new Date().toISOString(), title: previous?.title || "" };
+  await writeLocks(locks);
+  await syncOpenTabs();
+  await promptForLockedTitle(tabId, !previous);
+}
+
+async function promptForLockedTitle(tabId, initialLock = false) {
   try {
     await reconcileTab(tabId);
     const state = await getPageState(tabId);
     const response = await chrome.tabs.sendMessage(tabId, {
       source: "page-locker",
       type: "prompt-title",
+      initialLock,
     });
     if (!state.enabled || typeof response?.title !== "string") return;
 
     const currentState = await getPageState(tabId);
-    if (!currentState.enabled || currentState.href !== state.href) return;
+    if (!currentState.enabled || currentState.href !== state.href || currentState.lockKey !== state.lockKey) return;
 
     const locks = await readLocks();
-    if (!locks[state.href]) return;
+    if (!locks[state.lockKey]) return;
 
-    locks[state.href] = { ...locks[state.href], title: response.title };
+    locks[state.lockKey] = { ...locks[state.lockKey], title: response.title };
     await writeLocks(locks);
-    await setPageLocked(tabId, true, state.href, response.title);
+    await reconcileTab(tabId);
 
     const tabs = await chrome.tabs.query({});
     await Promise.all(
       tabs
-        .filter((other) => other.id !== tabId && other.url === state.href)
+        .filter((other) => other.id !== tabId && scope.matches(locks[state.lockKey], other.url))
         .map((other) => reconcileTab(other.id))
     );
   } catch (error) {
@@ -136,7 +181,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 async function ensureContentScript(tabId) {
   await chrome.scripting.executeScript({
     target: { tabId },
-    files: ["content.js"],
+    files: ["lock-scope.js", "content.js"],
   });
 }
 
@@ -147,13 +192,15 @@ async function getPageState(tabId) {
   });
 }
 
-async function setPageLocked(tabId, enabled, href, title = "") {
+async function setPageLocked(tabId, enabled, href, title = "", mode = "exact", lockKey = "") {
   return await chrome.tabs.sendMessage(tabId, {
     source: "page-locker",
     type: "set-locked",
     enabled,
     href,
     title,
+    mode,
+    lockKey,
   });
 }
 
@@ -166,7 +213,8 @@ async function reconcileTab(tabId) {
   }
 
   if (tab && tab.discarded) {
-    await renderAction(tabId, Boolean(tabHref && (await readLock(tabHref))));
+    const lock = tabHref ? await readLock(tabHref) : null;
+    await renderAction(tabId, Boolean(lock), lock?.mode);
     return;
   }
 
@@ -176,18 +224,19 @@ async function reconcileTab(tabId) {
     const href = state.href || "";
     const lock = href ? await readLock(href) : null;
     const shouldLock = Boolean(lock);
-    const lockedHref = shouldLock ? href : "";
+    const lockedHref = shouldLock ? lock.href : "";
     const title = typeof lock?.title === "string" ? lock.title : "";
 
     if (
       state.enabled !== shouldLock ||
       state.lockedHref !== lockedHref ||
-      state.customTitle !== title
+      state.customTitle !== title ||
+      (shouldLock && (state.mode !== lock.mode || state.lockKey !== lock.key))
     ) {
-      await setPageLocked(tabId, shouldLock, href, title);
+      await setPageLocked(tabId, shouldLock, lockedHref, title, lock?.mode, lock?.key);
     }
 
-    await renderAction(tabId, shouldLock);
+    await renderAction(tabId, shouldLock, lock?.mode);
   } catch (error) {
     console.warn("page-locker: unable to reconcile tab", error);
     await renderUnavailable(tabId);
@@ -201,19 +250,18 @@ async function syncActionFromUrl(tabId, href) {
   }
 
   const lock = href ? await readLock(href) : null;
-  await renderAction(tabId, Boolean(lock));
+  await renderAction(tabId, Boolean(lock), lock?.mode);
 }
 
 async function syncOpenTabs() {
   try {
-    const locks = await readLocks();
     const tabs = await chrome.tabs.query({});
 
     for (const tab of tabs) {
       if (!Number.isInteger(tab.id)) continue;
 
       const href = tab.url || tab.pendingUrl || "";
-      if (href && locks[href]) {
+      if (href && canInjectContentScript(href)) {
         await reconcileTab(tab.id);
       } else if (href && !canInjectContentScript(href)) {
         await renderUnavailable(tab.id);
@@ -238,7 +286,7 @@ function canInjectContentScript(href) {
   return /^(https?|file):/.test(href);
 }
 
-async function renderAction(tabId, enabled) {
+async function renderAction(tabId, enabled, mode = "exact") {
   await chrome.action.setIcon({
     tabId,
     path: enabled ? LOCKED_ICONS : PAGE_ICONS,
@@ -246,7 +294,7 @@ async function renderAction(tabId, enabled) {
   await chrome.action.setBadgeText({ tabId, text: "" });
   await chrome.action.setTitle({
     tabId,
-    title: enabled ? TITLE_UNLOCK : TITLE_LOCK,
+    title: enabled ? `Page Locker: ${LOCK_TITLES[mode]} - click to unlock` : TITLE_LOCK,
   });
 }
 
@@ -266,26 +314,7 @@ async function readLock(href) {
   if (!href) return null;
 
   const locks = await readLocks();
-  return locks[href] || null;
-}
-
-async function rememberLock(href) {
-  if (!href) return;
-
-  const locks = await readLocks();
-  locks[href] = {
-    href,
-    lockedAt: new Date().toISOString(),
-  };
-  await writeLocks(locks);
-}
-
-async function forgetLock(href) {
-  if (!href) return;
-
-  const locks = await readLocks();
-  delete locks[href];
-  await writeLocks(locks);
+  return scope.find(locks, href);
 }
 
 async function readLocks() {

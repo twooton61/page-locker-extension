@@ -7,8 +7,22 @@ accident.
 
 ![page-locker locked page icon](icons/page-locked-128.png)
 
-Click the toolbar icon on a normal web page to toggle the lock for that exact
-URL. When locked, page-locker applies three cues:
+Click the toolbar icon on a normal web page to toggle an exact URL lock, including
+the query string and fragment (the part after `#`).
+Right-click the toolbar icon to choose the lock scope:
+
+- **Lock exact URL (including query string)** - protects the full URL, including
+  query parameters and the fragment. Changing a filter URL leaves this scope.
+- **Lock page (allow query string changes)** - protects the current URL path.
+  Query parameters and fragments can change, including filters that use
+  `history.pushState`, while the lock and custom title stay active.
+- **Lock domain (allow all paths and queries)** - allows navigation anywhere on
+  the current hostname, such as `app.slack.com` or `3.basecamp.com`, and warns
+  before following a link to another hostname. Subdomains are separate hosts.
+
+Choosing a scope replaces saved rules covering the current URL. Existing saved
+locks keep their original exact URL behavior. The tooltip shows the active mode.
+When locked, page-locker applies three cues:
 
 - **Navigation confirmation** - a standard `beforeunload` handler asks Chrome to
   show its built-in leave-page dialog before the document unloads, and an
@@ -18,15 +32,16 @@ URL. When locked, page-locker applies three cues:
 - **Locked toolbar state** - the extension icon changes to the locked page icon,
   and the toolbar tooltip switches to the unlock action.
 
-Locks are saved by exact URL. If you return to a locked URL later, page-locker
-reapplies the navigation confirmation and lock title automatically. Click the
-toolbar icon again on that URL to remove the saved lock.
+Locks are saved by scope. Returning to a matching URL reapplies the navigation
+confirmation and lock title automatically, including in other open tabs. Click
+the toolbar icon on a locked page to remove all saved rules covering its URL.
+Removing a rule also updates other tabs covered by that rule.
 
 When you first lock a page, a prompt lets you rename its tab. Cancel or leave the
 name blank to keep the site's title. To rename it later, right-click the toolbar
-icon and choose **Rename locked page…**. The custom title is saved with the URL's
-lock and survives reloads and browser restarts. Leave the name blank to restore
-the site's title. Unlocking the URL also restores the site's title and removes
+icon and choose **Rename locked page…**. The custom title is saved with the selected
+lock scope and survives reloads and browser restarts. Leave the name blank to restore
+the site's title. Unlocking also restores the site's title and removes
 the saved name.
 
 ## Zero dependencies
@@ -53,8 +68,16 @@ content scripts there.
 Locks are stored in `chrome.storage.local`, so they survive navigation and
 browser restarts. The extension requests host access for normal web pages so it
 can reapply a saved lock when a matching URL loads again. On browser startup,
-page-locker checks open tabs and re-arms any restored tab whose exact URL is
-locked.
+page-locker checks open tabs and re-arms any restored tab whose URL matches a
+saved lock.
+
+Link clicks and Turbo visits inside the selected scope proceed without a prompt.
+Closing or reloading the tab still uses Chrome's confirmation dialog. Chrome does
+not expose the destination URL to `beforeunload`, so address-bar navigation,
+forms, and other full document navigations outside the link guard can still show
+a confirmation within the same scope. Scripted History API changes and browser
+Back/Forward within a document cannot be cancelled by this guard; the saved scope
+is reapplied to the resulting URL.
 
 ## How it works
 
@@ -62,6 +85,11 @@ locked.
   scripting permissions, and host access for normal web pages.
 - `background.js` - service worker that toggles saved URL locks, updates the
   toolbar icon/title, and reapplies locks after navigation.
+- `lock-scope.js` - shared URL, page, and hostname matching rules.
 - `content.js` - idempotent page script that owns the `beforeunload` listener,
   in-page navigation guard, and title prefix for the loaded document.
 - `icons/` - unlocked and locked page icons used for the toolbar state.
+
+## Tests
+
+Run `node --test tests/page-locker.test.cjs` (Node.js 18 or newer).
