@@ -74,6 +74,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         if (scope.matches(lock, href) || key === state.lockKey) delete locks[key];
       }
       await writeLocks(locks);
+      await renderAction(tab.id, false);
       await setPageLocked(tab.id, false, href);
       await syncOpenTabs();
     } else {
@@ -113,6 +114,8 @@ async function lockTab(tabId, href, mode) {
   }
   locks[key] = { href, mode, lockedAt: new Date().toISOString(), title: previous?.title || "" };
   await writeLocks(locks);
+  // Apply the clicked tab first, even if another tab cannot respond yet.
+  await reconcileTab(tabId);
   await syncOpenTabs();
   await promptForLockedTitle(tabId, !previous);
 }
@@ -212,11 +215,9 @@ async function reconcileTab(tabId) {
     return;
   }
 
-  if (tab && tab.discarded) {
-    const lock = tabHref ? await readLock(tabHref) : null;
-    await renderAction(tabId, Boolean(lock), lock?.mode);
-    return;
-  }
+  // Toolbar state depends on saved rules, not content-script responsiveness.
+  await syncActionFromUrl(tabId, tabHref);
+  if (tab && tab.discarded) return;
 
   try {
     await ensureContentScript(tabId);

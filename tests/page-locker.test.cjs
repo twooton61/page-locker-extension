@@ -545,6 +545,75 @@ test("reload still prompts in broad modes when no link navigation is pending", (
 });
 
 
+test("toolbar icons and tooltips update on lock and unlock without reloading", async () => {
+  const extension = createExtension();
+  extension.page();
+  extension.page(2, "Duplicate", HREF);
+  await extension.toggle();
+  for (const id of [1, 2]) {
+    assert.equal(extension.actions.get(id).path[16], "icons/page-locked-16.png");
+    assert.match(extension.actions.get(id).title, /exact URL locked.*click to unlock/);
+  }
+  await extension.toggle();
+  for (const id of [1, 2]) {
+    assert.equal(extension.actions.get(id).path[16], "icons/page-16.png");
+    assert.equal(extension.actions.get(id).title, "Page Locker: click to lock this page");
+  }
+});
+
+test("the clicked page locks and updates its icon before a slow background tab responds", async () => {
+  const extension = createExtension();
+  extension.page(1, "Background", "https://other.test/");
+  const active = extension.page(2);
+  const inject = extension.chrome.scripting.executeScript;
+  let release;
+  let reached;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const entered = new Promise((resolve) => { reached = resolve; });
+  extension.chrome.scripting.executeScript = async (options) => {
+    if (options.target.tabId === 1) {
+      reached();
+      await blocked;
+    }
+    return inject(options);
+  };
+  const toggling = extension.toggle(2);
+  await entered;
+  try {
+    assert.equal(active.listeners.has("beforeunload"), true);
+    assert.equal(extension.actions.get(2).path[16], "icons/page-locked-16.png");
+    assert.match(extension.actions.get(2).title, /click to unlock/);
+  } finally {
+    release();
+    await toggling;
+  }
+});
+
+test("tab activation refreshes the icon before content-script injection completes", async () => {
+  const extension = createExtension({ [PAGE_KEY]: { href: HREF, mode: "page" } });
+  extension.page();
+  const inject = extension.chrome.scripting.executeScript;
+  let release;
+  let reached;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const entered = new Promise((resolve) => { reached = resolve; });
+  extension.chrome.scripting.executeScript = async (options) => {
+    reached();
+    await blocked;
+    return inject(options);
+  };
+  const activating = extension.chrome.tabs.onActivated.emit({ tabId: 1 });
+  await entered;
+  try {
+    assert.equal(extension.actions.get(1).path[16], "icons/page-locked-16.png");
+    assert.match(extension.actions.get(1).title, /click to unlock/);
+  } finally {
+    release();
+    await activating;
+  }
+});
+
+
 for (const changedHref of [`${HREF}?filter=closed#results`, `${HREF}?filter=open#other`]) {
   test(`the default lock includes query strings and fragments: ${changedHref}`, async () => {
     const href = `${HREF}?filter=open#results`;
