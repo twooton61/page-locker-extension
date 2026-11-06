@@ -88,7 +88,12 @@ is reapplied to the resulting URL.
 - `lock-scope.js` - shared URL, page, and hostname matching rules.
 - `content.js` - idempotent page script that owns the `beforeunload` listener,
   in-page navigation guard, and title prefix for the loaded document.
-- `icons/` - unlocked and locked page icons used for the toolbar state.
+- `icons/` - editable SVG sources and PNG exports for the unlocked and locked
+  unified page-and-lock icons. The page forms the lock body: a blue outline
+  with a transparent interior means unlocked; an amber fill means locked.
+- `scripts/render-icons.sh` - regenerates the 16, 32, 48, and 128 px PNGs from
+  the SVGs. Requires `rsvg-convert` (librsvg) only when editing icons; the
+  extension still loads directly without a build step.
 
 ## Tests
 
