@@ -20,7 +20,25 @@ function event() {
   };
 }
 
-function createPage(href, initialTitle) {
+function fakeElement(tagName) {
+  const listeners = new Map();
+  const element = {
+    tagName, style: {}, attributes: {}, children: [], parent: null, textContent: "",
+    setAttribute(name, value) { this.attributes[name] = value; },
+    addEventListener(name, listener) { listeners.set(name, listener); },
+    click() { listeners.get("click")?.({}); },
+    attachShadow() { this.shadowRoot = fakeElement("#shadow-root"); return this.shadowRoot; },
+    appendChild(child) { child.parent = this; this.children.push(child); return child; },
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter((child) => child !== this);
+      this.parent = null;
+    },
+  };
+  return element;
+}
+
+function createPage(href, initialTitle, { activation } = {}) {
   let title = initialTitle;
   let pendingMutation = false;
   const observers = new Set();
@@ -36,6 +54,8 @@ function createPage(href, initialTitle) {
   };
   const document = {
     head: {},
+    documentElement: fakeElement("html"),
+    createElement: fakeElement,
     get title() { return title; },
     set title(value) { title = value; pendingMutation = true; },
     addEventListener(name, listener) {
@@ -46,12 +66,14 @@ function createPage(href, initialTitle) {
   };
   const context = vm.createContext({
     document,
+    ...(activation ? { navigator: { userActivation: activation } } : {}),
     location: { href },
     URL,
     Date: class extends Date { static now() { return now; } },
     window: {
       addEventListener(name, listener) { listeners.set(name, listener); },
       removeEventListener(name) { listeners.delete(name); },
+      emit(name, event = {}) { listeners.get(name)?.(event); },
       prompt(_message, defaultTitle) {
         page.promptCount++;
         page.promptDefault = defaultTitle;
@@ -96,6 +118,9 @@ function createPage(href, initialTitle) {
     clickLink(href) {
       const link = { href, getAttribute() { return null; }, hasAttribute() { return false; } };
       return this.emitDocument("click", { target: { closest() { return link; } } });
+    },
+    banners() {
+      return document.documentElement.children.filter((child) => child.tagName === "page-locker-banner");
     },
     advanceTimers(duration) {
       const end = now + duration;
@@ -739,3 +764,72 @@ for (const changedHref of [`${HREF}?filter=closed#results`, `${HREF}?filter=open
     assert.equal(extension.actions.get(1).path[16], "icons/page-16.png");
   });
 }
+
+test("a locked page without user activation shows a banner until it is clicked", () => {
+  const activation = { hasBeenActive: false };
+  const page = createPage(HREF, "Work", { activation });
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF);
+  assert.equal(page.banners().length, 1);
+  const bar = page.banners()[0].shadowRoot.children[0];
+  assert.match(bar.textContent, /isn't active yet/);
+  assert.equal(page.listeners.has("pointerdown"), true);
+
+  // Repeated lock messages keep a single banner.
+  page.context.__pageLocker.setLocked(true, HREF);
+  assert.equal(page.banners().length, 1);
+
+  // An event that does not activate the page, such as Escape, keeps it.
+  page.context.window.emit("keydown");
+  page.advanceTimers(0);
+  assert.equal(page.banners().length, 1);
+
+  activation.hasBeenActive = true;
+  page.context.window.emit("pointerdown");
+  page.advanceTimers(0);
+  assert.equal(page.banners().length, 0);
+  assert.equal(page.listeners.has("pointerdown"), false);
+  assert.equal(page.listeners.has("beforeunload"), true, "the lock itself stays on");
+});
+
+test("clicking the banner hides it", () => {
+  const activation = { hasBeenActive: false };
+  const page = createPage(HREF, "Work", { activation });
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF);
+  activation.hasBeenActive = true;
+  page.banners()[0].shadowRoot.children[0].click();
+  page.advanceTimers(0);
+  assert.equal(page.banners().length, 0);
+});
+
+test("activation inside an iframe hides the banner on the next check", () => {
+  const activation = { hasBeenActive: false };
+  const page = createPage(HREF, "Work", { activation });
+  page.inject();
+  page.context.__pageLocker.setLocked(true, HREF);
+  page.advanceTimers(5000);
+  assert.equal(page.banners().length, 1, "polling must not stack banners");
+  activation.hasBeenActive = true;
+  page.advanceTimers(1000);
+  assert.equal(page.banners().length, 0);
+});
+
+test("no banner when the page was already active, when unlocked, or without the API", () => {
+  const active = createPage(HREF, "Work", { activation: { hasBeenActive: true } });
+  active.inject();
+  active.context.__pageLocker.setLocked(true, HREF);
+  assert.equal(active.banners().length, 0);
+
+  const unlocked = createPage(HREF, "Work", { activation: { hasBeenActive: false } });
+  unlocked.inject();
+  unlocked.context.__pageLocker.setLocked(true, HREF);
+  unlocked.context.__pageLocker.setLocked(false);
+  assert.equal(unlocked.banners().length, 0);
+  assert.equal(unlocked.listeners.has("pointerdown"), false);
+
+  const unsupported = createPage(HREF, "Work");
+  unsupported.inject();
+  unsupported.context.__pageLocker.setLocked(true, HREF);
+  assert.equal(unsupported.banners().length, 0);
+});

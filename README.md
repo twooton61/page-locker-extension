@@ -22,7 +22,7 @@ Right-click the toolbar icon to choose the lock scope:
 
 Choosing a scope replaces saved rules covering the current URL. Existing saved
 locks keep their original exact URL behavior. The tooltip shows the active mode.
-When locked, page-locker applies three cues:
+When locked, page-locker applies these cues:
 
 - **Navigation confirmation** - a standard `beforeunload` handler asks Chrome to
   show its built-in leave-page dialog before the document unloads, and an
@@ -31,6 +31,10 @@ When locked, page-locker applies three cues:
   to spot in the tab strip.
 - **Locked toolbar state** - the extension icon changes to the locked page icon,
   and the toolbar tooltip switches to the unlock action.
+- **Not-active banner** - Chrome only shows the leave-page dialog after you
+  click or type in the page. Until then, including tabs restored after a
+  browser restart, an amber banner at the top of the page says the lock is not
+  active yet. Click anywhere on the page, including the banner, to hide it.
 
 Locks are saved by scope. Returning to a matching URL reapplies the navigation
 confirmation and lock title automatically, including in other open tabs. Click
@@ -63,8 +67,9 @@ load.
 
 ## Usage notes
 
-Modern browsers control the exact confirmation dialog text, and Chrome may only
-show the dialog after the page has received user interaction. Restricted pages
+Modern browsers control the exact confirmation dialog text, and Chrome only
+shows the dialog after the page has received user interaction (the not-active
+banner marks pages that have not). Restricted pages
 such as `chrome://` pages cannot be locked because extensions cannot inject
 content scripts there.
 
@@ -90,7 +95,8 @@ is reapplied to the resulting URL.
   toolbar icon/title, and reapplies locks after navigation.
 - `lock-scope.js` - shared URL, page, and hostname matching rules.
 - `content.js` - idempotent page script that owns the `beforeunload` listener,
-  in-page navigation guard, and title prefix for the loaded document.
+  in-page navigation guard, title prefix, and not-active banner for the loaded
+  document.
 - `icons/` - editable SVG sources and PNG exports for the unlocked and locked
   unified page-and-lock icons. The page forms the lock body: a blue outline
   with a transparent interior means unlocked; an amber fill means locked.

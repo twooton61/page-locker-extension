@@ -8,6 +8,11 @@
   const GLOBAL_KEY = "__pageLocker";
   const TITLE_PREFIX = "🔒 ";
   const CONFIRM_MESSAGE = "This page is locked. Leave it?";
+  const ARM_MESSAGE =
+    "🔒 Page Locker isn't active yet. Click anywhere on this page to turn on the leave warning.";
+  // Events that can give the page user activation.
+  const ARM_EVENTS = ["pointerdown", "mousedown", "keydown", "touchend"];
+  const ARM_POLL_MS = 1000;
 
   if (globalThis[GLOBAL_KEY]) return;
 
@@ -21,6 +26,8 @@
   let pageTitle = "";
   let customTitle = "";
   let allowNavigationUntil = 0;
+  let armBanner = null;
+  let armPoll = 0;
 
   function isLockActive() {
     if (!enabled) return false;
@@ -41,6 +48,80 @@
     event.preventDefault();
     event.returnValue = true;
     return true;
+  }
+
+  // Chrome only shows the beforeunload dialog after the page has had a click
+  // or keypress. Until then, tell the user the lock cannot warn them yet.
+  function needsActivation() {
+    const activation = globalThis.navigator && globalThis.navigator.userActivation;
+    return Boolean(activation) && !activation.hasBeenActive;
+  }
+
+  function updateArmBanner() {
+    if (isLockActive() && needsActivation()) {
+      showArmBanner();
+    } else {
+      hideArmBanner();
+    }
+  }
+
+  function onArmEvent() {
+    window.setTimeout(updateArmBanner, 0);
+  }
+
+  function pollArmBanner() {
+    // Clicks inside iframes activate this page without reaching its listeners.
+    armPoll = window.setTimeout(() => {
+      armPoll = 0;
+      updateArmBanner();
+    }, ARM_POLL_MS);
+  }
+
+  function showArmBanner() {
+    if (!armPoll) pollArmBanner();
+    if (armBanner) return;
+
+    const root = document.documentElement || document.body;
+    if (!root || typeof document.createElement !== "function") return;
+
+    // A shadow root keeps site styles out. Styles are set through CSSOM so a
+    // strict page Content-Security-Policy cannot block them.
+    armBanner = document.createElement("page-locker-banner");
+    Object.assign(armBanner.style, {
+      all: "initial",
+      position: "fixed",
+      top: "0",
+      left: "0",
+      right: "0",
+      zIndex: "2147483647",
+    });
+    const bar = document.createElement("div");
+    bar.textContent = ARM_MESSAGE;
+    bar.setAttribute("role", "status");
+    Object.assign(bar.style, {
+      boxSizing: "border-box",
+      padding: "8px 16px",
+      background: "#FBBF24",
+      borderBottom: "2px solid #B45309",
+      color: "#451A03",
+      font: "600 14px/1.4 system-ui, sans-serif",
+      textAlign: "center",
+      cursor: "pointer",
+    });
+    // Clicking the banner itself gives the page user activation.
+    bar.addEventListener("click", onArmEvent);
+    armBanner.attachShadow({ mode: "closed" }).appendChild(bar);
+    root.appendChild(armBanner);
+
+    for (const name of ARM_EVENTS) window.addEventListener(name, onArmEvent, true);
+  }
+
+  function hideArmBanner() {
+    if (!armBanner) return;
+
+    for (const name of ARM_EVENTS) window.removeEventListener(name, onArmEvent, true);
+    armBanner.remove();
+    armBanner = null;
   }
 
   function getState() {
@@ -256,8 +337,10 @@
       window.addEventListener("beforeunload", beforeUnload);
       document.addEventListener("click", onClick, true);
       document.addEventListener("turbo:before-visit", onTurboBeforeVisit, true);
+      updateArmBanner();
     } else {
       allowNavigationUntil = 0;
+      hideArmBanner();
     }
 
     if (enabled || customTitle) {
