@@ -37,12 +37,15 @@ confirmation and lock title automatically, including in other open tabs. Click
 the toolbar icon on a locked page to remove all saved rules covering its URL.
 Removing a rule also updates other tabs covered by that rule.
 
-When you first lock a page, a prompt lets you rename its tab. Cancel or leave the
-name blank to keep the site's title. To rename it later, right-click the toolbar
-icon and choose **Rename locked page…**. The custom title is saved with the selected
-lock scope and survives reloads and browser restarts. Leave the name blank to restore
-the site's title. Unlocking also restores the site's title and removes
-the saved name.
+When you lock a page, a prompt lets you rename its tab. Cancel or leave the
+name blank to keep the site's title. To rename any page, locked or not,
+right-click the toolbar icon and choose **Rename page…**. Names survive reloads
+and browser restarts. A locked page shows its name after the lock emoji. An
+unlocked page shows just the name, with no extra marker.
+
+A locked page's name is saved with its lock scope. An unlocked page's name
+covers its exact URL. Unlocking keeps the name. To remove a name, rename the
+page with a blank name, and the tab follows the site's title again.
 
 ## Zero dependencies
 

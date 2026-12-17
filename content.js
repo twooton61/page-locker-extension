@@ -1,5 +1,6 @@
 // Idempotent content script for page-locker.
-// It owns exactly one navigation lock for this loaded document.
+// It owns exactly one navigation lock and custom tab name for this loaded
+// document.
 
 (() => {
   "use strict";
@@ -16,7 +17,7 @@
   let lockKey = "";
   let titleObserver = null;
   let applyingTitle = false;
-  let prefixedTitle = null;
+  let appliedTitle = null;
   let pageTitle = "";
   let customTitle = "";
   let allowNavigationUntil = 0;
@@ -62,28 +63,39 @@
     }
   }
 
-  function applyLockedTitle() {
-    if (!isLockActive() || applyingTitle) return;
+  // Locked pages get the lock prefix. Unlocked pages with a custom name show
+  // just the name.
+  function applyTitle() {
+    if (applyingTitle || (!enabled && !customTitle)) return;
+    if (!chrome.runtime.id) {
+      setLocked(false);
+      return;
+    }
 
-    if (document.title !== prefixedTitle) {
+    if (document.title !== appliedTitle) {
       pageTitle = document.title;
     }
 
     const title = customTitle || pageTitle;
-    const nextTitle = title.startsWith(TITLE_PREFIX)
-      ? title
-      : `${TITLE_PREFIX}${title}`;
-    prefixedTitle = nextTitle;
+    const nextTitle = enabled && !title.startsWith(TITLE_PREFIX)
+      ? `${TITLE_PREFIX}${title}`
+      : title;
+    appliedTitle = nextTitle;
     if (document.title !== nextTitle) setDocumentTitle(nextTitle);
   }
 
-  function clearLockedTitle() {
-    if (prefixedTitle !== null && document.title === prefixedTitle) {
+  function clearTitle() {
+    if (appliedTitle !== null && document.title === appliedTitle) {
       setDocumentTitle(pageTitle);
     }
 
-    prefixedTitle = null;
-    customTitle = "";
+    appliedTitle = null;
+  }
+
+  function siteTitle() {
+    return appliedTitle !== null && document.title === appliedTitle
+      ? pageTitle
+      : document.title;
   }
 
   function onClick(event) {
@@ -213,7 +225,7 @@
     if (titleObserver || !root) return;
 
     titleObserver = new MutationObserver(() => {
-      applyLockedTitle();
+      applyTitle();
     });
     titleObserver.observe(root, {
       childList: true,
@@ -234,7 +246,7 @@
     mode = nextMode;
     lockKey = enabled ? nextLockKey : "";
     lockedHref = enabled ? href || location.href : "";
-    customTitle = enabled && typeof title === "string" ? title : "";
+    customTitle = typeof title === "string" ? title : "";
 
     window.removeEventListener("beforeunload", beforeUnload);
     document.removeEventListener("click", onClick, true);
@@ -244,12 +256,16 @@
       window.addEventListener("beforeunload", beforeUnload);
       document.addEventListener("click", onClick, true);
       document.addEventListener("turbo:before-visit", onTurboBeforeVisit, true);
-      startTitleObserver();
-      applyLockedTitle();
     } else {
       allowNavigationUntil = 0;
+    }
+
+    if (enabled || customTitle) {
+      startTitleObserver();
+      applyTitle();
+    } else {
       stopTitleObserver();
-      clearLockedTitle();
+      clearTitle();
     }
 
     return getState();
@@ -269,17 +285,14 @@
     }
 
     if (message.type === "prompt-title") {
-      if (!enabled) {
-        window.alert("Lock this page with the toolbar icon before renaming it.");
-        sendResponse({ title: null });
-        return false;
-      }
-
-      const title = window.prompt(
-        "Rename locked page. Leave blank to restore the site's title:",
-        message.initialLock ? document.title : customTitle || pageTitle
+      const original = siteTitle();
+      const input = window.prompt(
+        "Rename this tab. Leave blank to restore the site's title:",
+        customTitle || original
       );
-      sendResponse({ title: title === null ? null : title.trim() });
+      const title = input === null ? null : input.trim();
+      // Keeping the site's title saves no name, so the tab follows the site.
+      sendResponse({ title: title === original ? "" : title });
       return false;
     }
 

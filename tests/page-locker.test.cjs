@@ -196,7 +196,7 @@ test("locking prompts for a title and saves it for matching tabs", async () => {
   page.nextTitle = "  Project dashboard  ";
   await extension.toggle();
   assert.equal(page.promptCount, 1);
-  assert.equal(page.promptDefault, "🔒 Work");
+  assert.equal(page.promptDefault, "Work", "the default omits the lock prefix");
   assert.equal(page.document.title, "🔒 Project dashboard");
   assert.equal(duplicate.document.title, "🔒 Project dashboard");
   assert.equal(extension.storage[LOCKS_KEY][HREF].title, "Project dashboard");
@@ -218,6 +218,22 @@ for (const title of [null, "   "]) {
     assert.equal(page.listeners.has("beforeunload"), true);
   });
 }
+
+test("locking prompts before syncing a frozen background tab", async () => {
+  const extension = createExtension();
+  const page = extension.page();
+  extension.page(2, "Frozen", "https://example.com/other");
+  const executeScript = extension.chrome.scripting.executeScript;
+  extension.chrome.scripting.executeScript = (options) =>
+    options.target.tabId === 2 ? new Promise(() => {}) : executeScript(options);
+  page.nextTitle = "Named";
+
+  void extension.toggle();
+  for (let i = 0; i < 50; i++) await new Promise(setImmediate);
+
+  assert.equal(page.promptCount, 1);
+  assert.equal(extension.storage[LOCKS_KEY][HREF].title, "Named");
+});
 
 test("the toolbar menu renames a locked URL and updates matching tabs", async () => {
   const extension = createExtension();
@@ -273,7 +289,7 @@ test("clearing a name restores the latest site title and keeps the lock", async 
   assert.equal(page.document.title, "🔒 New notification (2)");
 });
 
-test("unlocking restores the site title and forgets the custom name", async () => {
+test("unlocking keeps the custom name without the lock prefix", async () => {
   const extension = createExtension();
   const page = extension.page();
   await extension.toggle();
@@ -281,13 +297,28 @@ test("unlocking restores the site title and forgets the custom name", async () =
   page.setSiteTitle("Latest site title");
   await extension.toggle();
   page.flushTitles();
-  assert.equal(page.document.title, "Latest site title");
+  assert.equal(page.document.title, "My work");
   assert.equal(page.listeners.has("beforeunload"), false);
-  assert.equal(extension.storage[LOCKS_KEY][HREF], undefined);
+  assert.equal(extension.storage[LOCKS_KEY][HREF].locked, false);
+  assert.equal(extension.storage[LOCKS_KEY][HREF].title, "My work");
+  assert.equal(extension.actions.get(1).path[16], "icons/page-16.png");
+
   page.nextTitle = null;
   await extension.toggle();
   page.flushTitles();
-  assert.equal(page.document.title, "🔒 Latest site title");
+  assert.equal(page.document.title, "🔒 My work");
+  assert.equal(page.listeners.has("beforeunload"), true);
+});
+
+test("unlocking a page without a name restores the latest site title", async () => {
+  const extension = createExtension();
+  const page = extension.page();
+  await extension.toggle();
+  page.setSiteTitle("Latest site title");
+  await extension.toggle();
+  page.flushTitles();
+  assert.equal(page.document.title, "Latest site title");
+  assert.deepEqual(extension.storage[LOCKS_KEY], {});
 });
 
 test("cancelling a rename leaves the saved name intact", async () => {
@@ -308,18 +339,90 @@ test("locks saved before custom titles still work, including a site's lock prefi
   page.flushTitles();
   assert.equal(page.document.title, "🔒 Private work");
   await extension.rename("Custom");
+  assert.equal(page.promptDefault, "🔒 Private work");
+  assert.equal(page.document.title, "🔒 Custom");
+  await extension.rename("   ");
   await extension.toggle();
   page.flushTitles();
   assert.equal(page.document.title, "🔒 Private work");
+  assert.deepEqual(extension.storage[LOCKS_KEY], {});
 });
 
-test("renaming an unlocked page explains how to lock it first", async () => {
+test("renaming an unlocked page saves a name without locking it", async () => {
   const extension = createExtension();
   const page = extension.page();
-  await extension.rename("Custom");
-  assert.equal(page.alerts.length, 1);
-  assert.equal(page.document.title, "Work");
+  const duplicate = extension.page(2, "Another copy");
+  const differentUrl = extension.page(3, "Other page", `${HREF}?filter=open`);
+  await extension.rename("  Project dashboard  ");
+  assert.equal(page.alerts.length, 0);
+  assert.equal(page.document.title, "Project dashboard");
+  assert.equal(duplicate.document.title, "Project dashboard");
+  assert.equal(differentUrl.document.title, "Other page", "names default to the exact URL");
+  assert.deepEqual(extension.storage[LOCKS_KEY], {
+    [HREF]: { href: HREF, mode: "exact", locked: false, title: "Project dashboard" },
+  });
+  assert.equal(page.listeners.has("beforeunload"), false);
+  assert.equal(extension.actions.get(1).path[16], "icons/page-16.png");
+  assert.equal(extension.actions.get(1).title, "Page Locker: click to lock this page");
+
+  page.setSiteTitle("New notification (1)");
+  assert.equal(page.document.title, "Project dashboard");
+
+  const restarted = createExtension(extension.storage[LOCKS_KEY]);
+  const restored = restarted.page(1, "Fresh site title");
+  await restarted.chrome.runtime.onStartup.emit();
+  restored.flushTitles();
+  assert.equal(restored.document.title, "Project dashboard");
+  assert.equal(restored.listeners.has("beforeunload"), false);
+
+  await extension.rename("");
+  assert.equal(page.document.title, "New notification (1)");
   assert.deepEqual(extension.storage[LOCKS_KEY], {});
+});
+
+test("accepting the site's title unchanged saves no name", async () => {
+  const extension = createExtension();
+  const page = extension.page();
+  await extension.rename("Work");
+  assert.equal(page.promptDefault, "Work");
+  assert.deepEqual(extension.storage[LOCKS_KEY], {});
+  page.setSiteTitle("Inbox (3)");
+  assert.equal(page.document.title, "Inbox (3)");
+});
+
+test("locking a renamed page keeps its name", async () => {
+  const extension = createExtension();
+  const page = extension.page();
+  await extension.rename("My work");
+  page.nextTitle = null;
+  await extension.toggle();
+  page.flushTitles();
+  assert.equal(page.promptDefault, "My work");
+  assert.equal(page.document.title, "🔒 My work");
+  assert.equal(extension.storage[LOCKS_KEY][HREF].locked, undefined);
+  assert.equal(extension.storage[LOCKS_KEY][HREF].title, "My work");
+});
+
+test("a name-only rule does not hide a broader lock", async () => {
+  const extension = createExtension({
+    "domain:example.com": { href: "https://example.com/other", mode: "domain", title: "" },
+    [HREF]: { href: HREF, mode: "exact", locked: false, title: "Named page" },
+  });
+  const page = extension.page();
+  const other = extension.page(2, "Other", "https://example.com/other");
+  await extension.chrome.runtime.onStartup.emit();
+  page.flushTitles();
+  assert.equal(page.context.__pageLocker.getState().mode, "domain");
+  assert.equal(page.document.title, "🔒 Named page");
+  assert.equal(other.document.title, "🔒 Other");
+  assert.match(extension.actions.get(1).title, /domain locked/);
+
+  // Unlocking removes the broader lock and leaves the page's name.
+  await extension.toggle();
+  page.flushTitles();
+  assert.equal(page.document.title, "Named page");
+  assert.equal(other.context.__pageLocker.getState().enabled, false);
+  assert.deepEqual(Object.keys(extension.storage[LOCKS_KEY]), [HREF]);
 });
 
 test("repeated injection adds only one link confirmation", () => {
@@ -431,9 +534,12 @@ for (const mode of ["exact", "page", "domain"]) {
     assert.equal(restored.context.__pageLocker.getState().mode, mode);
     assert.equal(restored.document.title, "🔒 Workspace");
     await extension.toggle();
-    assert.deepEqual(extension.storage[LOCKS_KEY], {});
+    assert.deepEqual(Object.keys(extension.storage[LOCKS_KEY]), [key]);
+    assert.equal(extension.storage[LOCKS_KEY][key].locked, false);
+    assert.equal(page.context.__pageLocker.getState().enabled, false);
     assert.equal(query.context.__pageLocker.getState().enabled, false);
     assert.equal(path.context.__pageLocker.getState().enabled, false);
+    if (mode === "domain") assert.equal(path.document.title, "Workspace");
   });
 }
 
@@ -470,7 +576,8 @@ test("page scope stays locked across query changes", async () => {
   assert.equal(page.document.title, "🔒 My filters");
   assert.equal(page.confirmCount, 0);
   await extension.toggle();
-  assert.deepEqual(extension.storage[LOCKS_KEY], {});
+  assert.equal(extension.storage[LOCKS_KEY][PAGE_KEY].locked, false);
+  assert.equal(page.document.title, "My filters");
 });
 
 test("internal domain navigation skips unload confirmation then protects the new page", () => {

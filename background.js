@@ -1,6 +1,7 @@
 // Background service worker for page-locker.
 // Click the extension action to persistently toggle a beforeunload lock for the
-// active URL, including its query string and fragment.
+// active URL, including its query string and fragment. Saved rules are locks
+// or, with `locked: false`, custom tab names for unlocked pages.
 
 importScripts("lock-scope.js");
 const scope = globalThis.pageLockerScope;
@@ -37,7 +38,7 @@ let memoryLocks = {};
 chrome.runtime.onInstalled.addListener(async () => {
   chrome.contextMenus.create({
     id: RENAME_MENU_ID,
-    title: "Rename locked page…",
+    title: "Rename page…",
     contexts: ["action"],
   });
   for (const [mode, title] of Object.entries(LOCK_MODES)) {
@@ -70,12 +71,18 @@ chrome.action.onClicked.addListener(async (tab) => {
     if (state.enabled || storedLock) {
       const locks = await readLocks();
       // Unlock all rules covering this URL so a broader rule cannot re-arm it.
+      // A custom name outlives its lock as a name-only rule.
       for (const [key, lock] of Object.entries(locks)) {
-        if (scope.matches(lock, href) || key === state.lockKey) delete locks[key];
+        if (!scope.isLocked(lock)) continue;
+        if (!scope.matches(lock, href) && key !== state.lockKey) continue;
+        if (lock.title) {
+          locks[key] = { ...lock, locked: false };
+        } else {
+          delete locks[key];
+        }
       }
       await writeLocks(locks);
-      await renderAction(tab.id, false);
-      await setPageLocked(tab.id, false, href);
+      await reconcileTab(tab.id);
       await syncOpenTabs();
     } else {
       await lockTab(tab.id, href, "exact");
@@ -89,7 +96,8 @@ chrome.action.onClicked.addListener(async (tab) => {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!Number.isInteger(tab?.id)) return;
   if (info.menuItemId === RENAME_MENU_ID) {
-    await promptForLockedTitle(tab.id);
+    await promptForTitle(tab.id);
+    await syncOpenTabs();
     return;
   }
   const mode = String(info.menuItemId).replace("page-locker-", "");
@@ -108,47 +116,69 @@ async function lockTab(tabId, href, mode) {
   const locks = await readLocks();
   const key = scope.key(href, mode);
   const previous = scope.find(locks, href);
-  // Replace all covering rules so the selected mode takes effect immediately.
-  for (const [key, lock] of Object.entries(locks)) {
-    if (scope.matches(lock, href)) delete locks[key];
+  const existing = locks[key];
+  // Replace all covering locks so the selected mode takes effect immediately.
+  // Name-only rules stay, so a broader name keeps naming its other pages.
+  for (const [ruleKey, lock] of Object.entries(locks)) {
+    if (scope.isLocked(lock) && scope.matches(lock, href)) delete locks[ruleKey];
   }
-  locks[key] = { href, mode, lockedAt: new Date().toISOString(), title: previous?.title || "" };
+  locks[key] = {
+    href,
+    mode,
+    lockedAt: new Date().toISOString(),
+    title: existing?.title || previous?.title || "",
+  };
   await writeLocks(locks);
-  // Apply the clicked tab first, even if another tab cannot respond yet.
+  // Apply and name the clicked tab before syncing others: a frozen
+  // background tab can stall the sync and would hold back the prompt.
   await reconcileTab(tabId);
+  await promptForTitle(tabId);
   await syncOpenTabs();
-  await promptForLockedTitle(tabId, !previous);
 }
 
-async function promptForLockedTitle(tabId, initialLock = false) {
+async function promptForTitle(tabId) {
   try {
     await reconcileTab(tabId);
     const state = await getPageState(tabId);
     const response = await chrome.tabs.sendMessage(tabId, {
       source: "page-locker",
       type: "prompt-title",
-      initialLock,
     });
-    if (!state.enabled || typeof response?.title !== "string") return;
+    if (typeof response?.title !== "string") return;
 
     const currentState = await getPageState(tabId);
-    if (!currentState.enabled || currentState.href !== state.href || currentState.lockKey !== state.lockKey) return;
+    if (!state.href || currentState.href !== state.href) return;
 
     const locks = await readLocks();
-    if (!locks[state.lockKey]) return;
-
-    locks[state.lockKey] = { ...locks[state.lockKey], title: response.title };
+    saveTitle(locks, state.href, response.title);
     await writeLocks(locks);
     await reconcileTab(tabId);
-
-    const tabs = await chrome.tabs.query({});
-    await Promise.all(
-      tabs
-        .filter((other) => other.id !== tabId && scope.matches(locks[state.lockKey], other.url))
-        .map((other) => reconcileTab(other.id))
-    );
   } catch (error) {
-    console.warn("page-locker: unable to rename locked page", error);
+    console.warn("page-locker: unable to rename page", error);
+  }
+}
+
+function saveTitle(locks, href, title) {
+  if (!title) {
+    // Clear every name covering this URL so the site's title shows again.
+    for (const [key, rule] of Object.entries(locks)) {
+      if (!rule.title || !scope.matches(rule, href)) continue;
+      if (scope.isLocked(rule)) {
+        locks[key] = { ...rule, title: "" };
+      } else {
+        delete locks[key];
+      }
+    }
+    return;
+  }
+
+  // A locked page keeps its name with its lock scope. An unlocked page
+  // updates the name covering it, or gets a name for its exact URL.
+  const target = scope.find(locks, href) || scope.findName(locks, href);
+  if (target) {
+    locks[target.key] = { ...locks[target.key], title };
+  } else {
+    locks[scope.key(href, "exact")] = { href, mode: "exact", locked: false, title };
   }
 }
 
@@ -223,10 +253,12 @@ async function reconcileTab(tabId) {
     await ensureContentScript(tabId);
     const state = await getPageState(tabId);
     const href = state.href || "";
-    const lock = href ? await readLock(href) : null;
+    const locks = href ? await readLocks() : {};
+    const lock = href ? scope.find(locks, href) : null;
+    const name = href ? scope.findName(locks, href) : null;
     const shouldLock = Boolean(lock);
     const lockedHref = shouldLock ? lock.href : "";
-    const title = typeof lock?.title === "string" ? lock.title : "";
+    const title = name?.title || "";
 
     if (
       state.enabled !== shouldLock ||
